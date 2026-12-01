@@ -26,6 +26,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
+import org.apache.cloudstack.utils.qemu.QemuImg;
+import org.apache.cloudstack.utils.qemu.QemuImgException;
+import org.apache.cloudstack.utils.qemu.QemuImgFile;
+import org.apache.logging.log4j.Logger;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -33,6 +37,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.libvirt.Connect;
 import org.libvirt.StoragePool;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
@@ -375,5 +380,45 @@ public class LibvirtStorageAdaptorTest {
         Assert.assertEquals(16L << 20, LibvirtStorageAdaptor.getRbdLuks2HeaderSize(8L << 20));
         Assert.assertEquals(16L << 20, LibvirtStorageAdaptor.getRbdLuks2HeaderSize(16L << 20));
         Assert.assertEquals(32L << 20, LibvirtStorageAdaptor.getRbdLuks2HeaderSize(32L << 20));
+    }
+
+    private static final String CEPH_KEY = "AQBfake+key/ForUnitTests0000000000000000==";
+
+    private KVMStoragePool mockRbdPool() {
+        KVMStoragePool rbdPool = Mockito.mock(KVMStoragePool.class);
+        Mockito.when(rbdPool.getType()).thenReturn(Storage.StoragePoolType.RBD);
+        Mockito.when(rbdPool.getSourceDir()).thenReturn("cloudstack");
+        Mockito.when(rbdPool.getSourceHost()).thenReturn("10.0.0.1");
+        Mockito.when(rbdPool.getAuthUserName()).thenReturn("cloudstack");
+        Mockito.when(rbdPool.getAuthSecret()).thenReturn(CEPH_KEY);
+        return rbdPool;
+    }
+
+    private String copyPhysicalDiskWithFailedConvertAndGetErrorLog(KVMPhysicalDisk disk, KVMStoragePool destPool) {
+        Logger originalLogger = libvirtStorageAdaptor.logger;
+        Logger loggerMock = Mockito.mock(Logger.class);
+        libvirtStorageAdaptor.logger = loggerMock;
+        try (MockedConstruction<QemuImg> ignored = Mockito.mockConstruction(QemuImg.class, (mock, context) ->
+                Mockito.doThrow(new QemuImgException("convert failed")).when(mock).convert(Mockito.any(QemuImgFile.class), Mockito.any(QemuImgFile.class)))) {
+            Assert.assertThrows(CloudRuntimeException.class, () -> libvirtStorageAdaptor.copyPhysicalDisk(disk, "vol-2", destPool, 0));
+        } finally {
+            libvirtStorageAdaptor.logger = originalLogger;
+        }
+        ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+        Mockito.verify(loggerMock).error(message.capture());
+        return message.getValue();
+    }
+
+    @Test
+    public void testCopyPhysicalDiskBetweenRbdPoolsMasksCephKeyWhenConvertFails() {
+        KVMStoragePool rbdPool = mockRbdPool();
+        KVMPhysicalDisk disk = new KVMPhysicalDisk("cloudstack/vol-1", "vol-1", rbdPool);
+        disk.setFormat(QemuImg.PhysicalDiskFormat.RAW);
+
+        String error = copyPhysicalDiskWithFailedConvertAndGetErrorLog(disk, rbdPool);
+
+        Assert.assertTrue(error.contains("rbd:cloudstack/vol-1:"));
+        Assert.assertTrue(error.contains("rbd:cloudstack/vol-2:"));
+        Assert.assertFalse(error.contains(CEPH_KEY));
     }
 }

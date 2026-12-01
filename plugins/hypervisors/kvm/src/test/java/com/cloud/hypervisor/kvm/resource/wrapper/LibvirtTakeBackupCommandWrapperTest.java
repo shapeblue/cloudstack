@@ -187,4 +187,22 @@ public class LibvirtTakeBackupCommandWrapperTest {
         Assert.assertTrue("the guest is not touched: " + calls, calls.isEmpty());
         Assert.assertTrue("the state file of the running backup is kept", stateFile.exists());
     }
+
+    @Test
+    public void executeMasksCephKeyInFailureOutput() throws IOException {
+        String cephKey = "AQBfake+key/ForUnitTests0000000000000000==";
+        try (MockedStatic<Script> script = Mockito.mockStatic(Script.class)) {
+            script.when(() -> Script.getExecutableAbsolutePath(Mockito.anyString())).thenAnswer(invocation -> invocation.getArgument(0));
+            script.when(() -> Script.executePipedCommands(Mockito.anyList(), Mockito.anyLong())).thenReturn(new Pair<>(1,
+                    "qemu-img convert failed for rbd:cloudstack/vol-1:id=cloudstack:key=" + cephKey + ":rbd_default_format=2 error"));
+            script.when(() -> Script.executeCommand(Mockito.any(String[].class))).thenReturn("shut off");
+            script.when(() -> Script.executeCommandForExitValue(Mockito.any(String[].class))).thenReturn(0);
+
+            BackupAnswer answer = (BackupAnswer) wrapper().execute(rbdBackupCommand(), resource());
+
+            Assert.assertFalse(answer.getResult());
+            Assert.assertEquals("qemu-img convert failed for rbd:cloudstack/vol-1:id=cloudstack:key=******:rbd_default_format=2 error",
+                    answer.getDetails());
+        }
+    }
 }

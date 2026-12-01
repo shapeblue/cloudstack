@@ -2053,7 +2053,7 @@ public class LibvirtStorageAdaptor implements StorageAdaptor {
             try {
                 qemu.convert(srcFile, destFile);
             } catch (QemuImgException | LibvirtException e) {
-                logger.error("Failed to convert " + srcFile.getFileName() + " to " + destFile.getFileName() + " the error was: " + e.getMessage());
+                logger.error("Failed to convert " + maskRbdKey(srcFile.getFileName()) + " to " + maskRbdKey(destFile.getFileName()) + " the error was: " + e.getMessage());
                 newDisk = null;
             }
         }
