@@ -52,6 +52,7 @@ import org.apache.cloudstack.context.CallContext;
 import org.apache.cloudstack.vm.bootgroup.readiness.InstanceBootGroupReadinessRule;
 import org.apache.cloudstack.vm.bootgroup.readiness.InstanceBootGroupReadinessRuleService;
 import org.apache.cloudstack.vm.bootgroup.readiness.ReadinessChecker;
+import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.EnumUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
@@ -205,11 +206,42 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
     @ActionEvent(eventType = EventTypes.EVENT_INSTANCE_BOOT_GROUP_DELETE, eventDescription = "deleting Instance Boot Group")
     public boolean deleteInstanceBootGroup(DeleteInstanceBootGroupCmd cmd) {
         InstanceBootGroupVO group = getGroupAndCheckAccess(cmd.getId());
+        return deleteBootGroupCascade(group);
+    }
+
+    @Override
+    public boolean deleteInstanceBootGroupsByAccount(long accountId) {
+        boolean success = true;
+        for (InstanceBootGroupVO group : instanceBootGroupDao.listByAccountId(accountId)) {
+            if (!deleteBootGroupCascade(group)) {
+                success = false;
+            }
+        }
+        return success;
+    }
+
+    private boolean deleteBootGroupCascade(InstanceBootGroupVO group) {
         return Transaction.execute((TransactionCallback<Boolean>) status -> {
+            List<InstanceBootGroupReadinessRuleVO> rules = instanceBootGroupReadinessRuleDao.searchAndCountByBootGroupId(
+                    group.getId(), null, null, null, null, null, null, null).first();
+            for (InstanceBootGroupReadinessRuleVO rule : rules) {
+                cascadeDeleteReadinessRule(rule);
+            }
             instanceBootGroupMemberDao.deleteByBootGroupId(group.getId());
             instanceBootGroupDao.remove(group.getId());
             return true;
         });
+    }
+
+    /**
+     * Mirrors {@link org.apache.cloudstack.vm.bootgroup.readiness.InstanceBootGroupReadinessRuleManagerImpl#deleteReadinessRule}'s
+     * own cascade, for call sites here that remove a member/group and must take its readiness
+     * rule(s) down with it instead of leaving them dangling.
+     */
+    private void cascadeDeleteReadinessRule(InstanceBootGroupReadinessRuleVO rule) {
+        instanceBootGroupReadinessRuleDetailsDao.removeDetails(rule.getId());
+        instanceBootGroupReadinessCheckResultDao.deleteByRuleId(rule.getId());
+        instanceBootGroupReadinessRuleDao.remove(rule.getId());
     }
 
     @Override
@@ -247,12 +279,19 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
         });
     }
 
+    /** Below this, a VM barely has time to boot before its first readiness check already times out. */
+    private static final long MIN_READINESS_ATTEMPT_TIMEOUT_SECONDS = 60;
+
     private void setOrClearOverride(long bootGroupId, String key, long value) {
         if (value < 0) {
             instanceBootGroupDetailsDao.setDetail(bootGroupId, key, null);
-        } else {
-            instanceBootGroupDetailsDao.setDetail(bootGroupId, key, String.valueOf(value));
+            return;
         }
+        if (InstanceBootGroupManagerImpl.ReadinessAttemptTimeoutSeconds.key().equals(key) && value < MIN_READINESS_ATTEMPT_TIMEOUT_SECONDS) {
+            throw new InvalidParameterValueException("Readiness attempt timeout must be at least "
+                    + MIN_READINESS_ATTEMPT_TIMEOUT_SECONDS + " seconds");
+        }
+        instanceBootGroupDetailsDao.setDetail(bootGroupId, key, String.valueOf(value));
     }
 
     @Override
@@ -368,12 +407,13 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
     }
 
     /**
-     * Makes room for a new member at {@code order} by bumping every existing member already at or
-     * past it up by one slot, rather than letting the new member silently share that order.
+     * Makes room for a new member at {@code order} by bumping every existing member strictly past
+     * it up by one slot. A member already sitting at exactly {@code order} is left alone and
+     * shares that order (tier) with the new member instead of being displaced.
      */
     private void shiftSiblingOrdersForInsert(long groupId, int order) {
         List<InstanceBootGroupMemberVO> siblings =
-                instanceBootGroupMemberDao.listByBootGroupIdAndEqualOrHigherOrder(groupId, order);
+                instanceBootGroupMemberDao.listByBootGroupIdAndHigherOrder(groupId, order);
         for (InstanceBootGroupMemberVO sibling : siblings) {
             sibling.setBootOrder(sibling.getBootOrder() + 1);
             instanceBootGroupMemberDao.update(sibling.getId(), sibling);
@@ -420,6 +460,10 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
             throw new InvalidParameterValueException("Unable to find boot group member with ID: " + cmd.getId());
         }
         getGroupAndCheckAccess(member.getBootGroupId());
+        for (InstanceBootGroupReadinessRuleVO rule : instanceBootGroupReadinessRuleDao.listByItem(
+                member.getBootGroupId(), member.getMemberType(), member.getMemberId())) {
+            cascadeDeleteReadinessRule(rule);
+        }
         instanceBootGroupMemberDao.expunge(member.getId());
         return true;
     }
@@ -450,8 +494,10 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
     }
 
     /**
-     * Shifts every other member between the old and new position by one slot — list-reorder
-     * semantics, not just moving the single member whose order was explicitly given.
+     * Shifts every other member strictly between the old and new position by one slot. A sibling
+     * already sitting at exactly {@code oldOrder} or exactly {@code newOrder} is left alone, so the
+     * moved member ends up sharing a tier at {@code newOrder} instead of displacing whoever is
+     * already there.
      */
     private void shiftSiblingOrders(InstanceBootGroupMemberVO member, int oldOrder, int newOrder) {
         int low = Math.min(oldOrder, newOrder);
@@ -482,12 +528,42 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
 
         List<InstanceBootGroupMemberVO> members = result.first();
         members.sort(Comparator.comparingInt(InstanceBootGroupMemberVO::getBootOrder));
+
+        String keyword = cmd.getKeyword();
+        if (keyword != null) {
+            members = members.stream()
+                    .filter(member -> StringUtils.containsIgnoreCase(resolveMemberName(member), keyword))
+                    .collect(Collectors.toList());
+        }
+        int totalCount = members.size();
+
+        Long startIndex = cmd.getStartIndex();
+        Long pageSize = cmd.getPageSizeVal();
+        if (startIndex != null && pageSize != null && pageSize > 0) {
+            int from = (int) Math.min(startIndex, members.size());
+            int to = (int) Math.min(from + pageSize, members.size());
+            members = members.subList(from, to);
+        }
+
         boolean includeReadiness = cmd.isReadinessDetailRequested();
         boolean includeChildren = cmd.isChildrenDetailRequested();
         boolean ignoreVmState = cmd.isIgnoreInstanceState();
         ListResponse<InstanceBootGroupMemberResponse> response = new ListResponse<>();
-        response.setResponses(members.stream().map(member -> createInstanceBootGroupMemberResponse(member, includeReadiness, includeChildren, ignoreVmState)).collect(Collectors.toList()), result.second());
+        response.setResponses(members.stream().map(member -> createInstanceBootGroupMemberResponse(member, includeReadiness, includeChildren, ignoreVmState)).collect(Collectors.toList()), totalCount);
         return response;
+    }
+
+    /**
+     * Lightweight name-only lookup used for keyword filtering, before paying for the full response
+     * (readiness computation, children, etc.) on every member in the group.
+     */
+    private String resolveMemberName(InstanceBootGroupMemberVO member) {
+        if (member.getMemberType() == InstanceBootGroupMember.MemberType.VirtualMachine) {
+            UserVmVO vm = userVmDao.findById(member.getMemberId());
+            return vm == null ? null : StringUtils.defaultIfEmpty(vm.getDisplayName(), vm.getHostName());
+        }
+        InstanceGroupVO instanceGroup = instanceGroupDao.findById(member.getMemberId());
+        return instanceGroup == null ? null : instanceGroup.getName();
     }
 
     @Override
@@ -500,10 +576,10 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
 
     @Override
     @ActionEvent(eventType = EventTypes.EVENT_INSTANCE_BOOT_GROUP_STOP, eventDescription = "stopping Instance Boot Group", async = true)
-    public InstanceBootGroup stopInstanceBootGroup(final StopInstanceBootGroupCmd cmd) {
+    public Pair<InstanceBootGroup, List<String>> stopInstanceBootGroup(final StopInstanceBootGroupCmd cmd) {
         InstanceBootGroupVO group = getGroupAndCheckAccess(cmd.getId());
-        instanceBootGroupManager.stopInstanceBootGroup(group, cmd.isForced());
-        return group;
+        List<String> failures = instanceBootGroupManager.stopInstanceBootGroup(group, cmd.isForced());
+        return new Pair<>(group, failures);
     }
 
     @Override
@@ -517,6 +593,15 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
     @Override
     public InstanceBootGroupResponse createInstanceBootGroupResponse(long id) {
         return createInstanceBootGroupResponse(instanceBootGroupJoinDao.findById(id));
+    }
+
+    @Override
+    public InstanceBootGroupResponse createInstanceBootGroupResponse(long id, List<String> failedMembers) {
+        InstanceBootGroupResponse response = createInstanceBootGroupResponse(id);
+        if (CollectionUtils.isNotEmpty(failedMembers)) {
+            response.setFailedMembers(failedMembers);
+        }
+        return response;
     }
 
     @Override
@@ -656,7 +741,7 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
     private ReadinessChecker.Result computeCachedInstanceGroupReadinessResult(long bootGroupId, long instanceGroupId, List<Long> memberVmIds, boolean ignoreVmState) {
         List<InstanceBootGroupReadinessRuleVO> groupRules = instanceBootGroupReadinessRuleDao.listEnabledByItem(bootGroupId, InstanceBootGroupMember.MemberType.InstanceGroup, instanceGroupId);
         if (!ignoreVmState && !groupRules.isEmpty()) {
-            instanceBootGroupReadinessRuleService.evaluateInstanceGroupReadiness(bootGroupId, instanceGroupId, Collections.emptySet());
+            instanceBootGroupReadinessRuleService.evaluateInstanceGroupReadiness(bootGroupId, instanceGroupId, Collections.emptySet(), null);
         }
         boolean hasMemberQuorumRule = groupRules.stream().anyMatch(rule -> rule.getRuleType() == InstanceBootGroupReadinessRule.RuleType.MemberQuorum);
         List<Pair<InstanceBootGroupReadinessRule, Long>> ownRuleAndCacheVmIds = new ArrayList<>();
@@ -874,6 +959,11 @@ public class InstanceBootGroupApiServiceImpl implements InstanceBootGroupService
     public Long getInstanceBootGroupIdForMember(long memberId) {
         InstanceBootGroupMember member = instanceBootGroupMemberDao.findById(memberId);
         return member == null ? null : member.getBootGroupId();
+    }
+
+    @Override
+    public InstanceBootGroup findInstanceBootGroup(long id) {
+        return instanceBootGroupDao.findById(id);
     }
 
     private InstanceBootGroupReadinessRuleResponse createInstanceBootGroupReadinessRuleResponse(InstanceBootGroupReadinessRule rule, boolean inherited, long statusVmId) {
