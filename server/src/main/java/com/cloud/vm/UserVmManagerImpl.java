@@ -399,6 +399,7 @@ import com.cloud.utils.Journal;
 import com.cloud.utils.NumbersUtil;
 import com.cloud.utils.Pair;
 import com.cloud.utils.StringUtils;
+import com.cloud.utils.Ternary;
 import com.cloud.utils.component.ComponentContext;
 import com.cloud.utils.component.ManagerBase;
 import com.cloud.utils.concurrency.NamedThreadFactory;
@@ -6113,6 +6114,12 @@ public class UserVmManagerImpl extends ManagerBase implements UserVmManager, Vir
         Pod destinationPod = getDestinationPod(podId, isRootAdmin);
         Cluster destinationCluster = getDestinationCluster(clusterId, isRootAdmin);
         HostVO destinationHost = getDestinationHost(hostId, isRootAdmin, isExplicitHost, quickRestore);
+        if (destinationPod == null && destinationCluster == null && destinationHost == null) {
+            Ternary<Pod, Cluster, HostVO> deployTimePlacement = getDeployTimePlacement(vm);
+            destinationPod = deployTimePlacement.first();
+            destinationCluster = deployTimePlacement.second();
+            destinationHost = deployTimePlacement.third();
+        }
         DataCenterDeployment plan = null;
         boolean deployOnGivenHost = false;
         if (destinationHost != null) {
@@ -6859,8 +6866,113 @@ public class UserVmManagerImpl extends ManagerBase implements UserVmManager, Vir
             networkIds = new ArrayList<>(userVmNetworkMap.values());
         }
 
-        return createVirtualMachine(cmd, zone, owner, serviceOffering, template, cmd.getHypervisor(), diskOfferingId, cmd.getSize(), overrideDiskOfferingId, dataDiskInfoList,
+        UserVm vm = createVirtualMachine(cmd, zone, owner, serviceOffering, template, cmd.getHypervisor(), diskOfferingId, cmd.getSize(), overrideDiskOfferingId, dataDiskInfoList,
                 networkIds, cmd.getIpToNetworkMap(), volume, snapshot);
+        saveDeployTimePlacementIfNotStarting(cmd, vm);
+        return vm;
+    }
+
+    /**
+     * Pod, cluster and host given to deployVirtualMachine are only used to start the VM right away. When the VM is not
+     * started then (startvm=false or a blank instance), keep them as hidden details so that the first start uses them.
+     */
+    protected void saveDeployTimePlacementIfNotStarting(DeployVMCmd cmd, UserVm vm) {
+        if (vm == null || (cmd.getStartVm() && !cmd.isBlankInstance())) {
+            return;
+        }
+        Long podId = null;
+        Long clusterId = null;
+        if (cmd instanceof DeployVMCmdByAdmin) {
+            podId = ((DeployVMCmdByAdmin) cmd).getPodId();
+            clusterId = ((DeployVMCmdByAdmin) cmd).getClusterId();
+        }
+        Map<String, Long> placement = new HashMap<>();
+        placement.put(VmDetailConstants.DEPLOY_POD_ID, podId);
+        placement.put(VmDetailConstants.DEPLOY_CLUSTER_ID, clusterId);
+        placement.put(VmDetailConstants.DEPLOY_HOST_ID, cmd.getHostId());
+        for (Map.Entry<String, Long> entry : placement.entrySet()) {
+            if (entry.getValue() != null) {
+                vmInstanceDetailsDao.addDetail(vm.getId(), entry.getKey(), String.valueOf(entry.getValue()), false);
+            }
+        }
+    }
+
+    private Long getLongVmDetail(long vmId, String key) {
+        VMInstanceDetailVO detail = vmInstanceDetailsDao.findDetail(vmId, key);
+        if (detail == null || StringUtils.isBlank(detail.getValue())) {
+            return null;
+        }
+        try {
+            return Long.valueOf(detail.getValue());
+        } catch (NumberFormatException e) {
+            logger.warn("Ignoring invalid value [{}] of detail {} for VM {}", detail.getValue(), key, vmId);
+            return null;
+        }
+    }
+
+    /**
+     * Placement saved by {@link #saveDeployTimePlacementIfNotStarting} for a VM that has never been started.
+     * It was authorized when the VM was deployed, so no admin check is done here. A saved host that is no longer
+     * Enabled and Up is replaced by its cluster. The placement is dropped when it conflicts with a READY ROOT
+     * volume on a cluster-scoped pool, because the start pins the VM to that pool's cluster and would otherwise fail.
+     */
+    protected Ternary<Pod, Cluster, HostVO> getDeployTimePlacement(UserVmVO vm) {
+        final Ternary<Pod, Cluster, HostVO> none = new Ternary<>(null, null, null);
+        if (vm.getLastHostId() != null) {
+            return none;
+        }
+        HostVO host = null;
+        Cluster cluster = null;
+        Pod pod = null;
+        Long savedHostId = getLongVmDetail(vm.getId(), VmDetailConstants.DEPLOY_HOST_ID);
+        if (savedHostId != null) {
+            host = _hostDao.findById(savedHostId);
+            if (host != null && (host.getResourceState() != ResourceState.Enabled || host.getStatus() != Status.Up)) {
+                logger.info("Host {} requested when VM {} was deployed is not Enabled and Up, using its cluster instead", host, vm);
+                cluster = _clusterDao.findById(host.getClusterId());
+                host = null;
+            }
+        }
+        if (host == null && cluster == null) {
+            Long savedClusterId = getLongVmDetail(vm.getId(), VmDetailConstants.DEPLOY_CLUSTER_ID);
+            cluster = savedClusterId != null ? _clusterDao.findById(savedClusterId) : null;
+        }
+        if (host == null && cluster == null) {
+            Long savedPodId = getLongVmDetail(vm.getId(), VmDetailConstants.DEPLOY_POD_ID);
+            pod = savedPodId != null ? _podDao.findById(savedPodId) : null;
+        }
+        if (host == null && cluster == null && pod == null) {
+            return none;
+        }
+        final Long requestedClusterId = host != null ? host.getClusterId() : (cluster != null ? cluster.getId() : null);
+        final long requestedPodId = host != null ? host.getPodId() : (cluster != null ? cluster.getPodId() : pod.getId());
+        StoragePoolVO rootPool = getClusterScopedPoolOfReadyRootVolume(vm);
+        boolean conflictsWithRootPool = rootPool != null
+                && ((requestedClusterId != null && !rootPool.getClusterId().equals(requestedClusterId))
+                    || !Objects.equals(rootPool.getPodId(), requestedPodId));
+        if (conflictsWithRootPool) {
+            logger.info("Ignoring placement requested when VM {} was deployed, its ROOT volume is ready on pool {} of another cluster",
+                    vm, rootPool);
+            return none;
+        }
+        return new Ternary<>(pod, cluster, host);
+    }
+
+    /**
+     * Same rule as the VM start: a READY ROOT volume (created from the VM's template, if any) on a cluster-scoped
+     * pool that is not in maintenance places the VM in that pool's cluster.
+     */
+    private StoragePoolVO getClusterScopedPoolOfReadyRootVolume(UserVmVO vm) {
+        for (VolumeVO vol : _volsDao.findReadyRootVolumesByInstance(vm.getId())) {
+            if (vol.getTemplateId() != null && vol.getTemplateId() != vm.getTemplateId()) {
+                continue;
+            }
+            StoragePoolVO pool = vol.getPoolId() != null ? _storagePoolDao.findById(vol.getPoolId()) : null;
+            if (pool != null && !pool.isInMaintenance() && pool.getClusterId() != null) {
+                return pool;
+            }
+        }
+        return null;
     }
 
     private UserVm createVirtualMachine(BaseDeployVMCmd cmd, DataCenter zone, Account owner, ServiceOffering serviceOffering, VirtualMachineTemplate template,

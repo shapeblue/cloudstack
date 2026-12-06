@@ -100,6 +100,7 @@ import org.apache.cloudstack.storage.datastore.db.PrimaryDataStoreDao;
 import org.apache.cloudstack.storage.datastore.db.StoragePoolVO;
 import org.apache.cloudstack.storage.datastore.db.TemplateDataStoreDao;
 import org.apache.cloudstack.storage.datastore.db.TemplateDataStoreVO;
+import org.apache.cloudstack.api.command.admin.vm.DeployVMCmdByAdmin;
 import org.apache.cloudstack.storage.template.VnfTemplateManager;
 import org.apache.cloudstack.userdata.UserDataManager;
 import org.apache.cloudstack.vm.UnmanagedVMsManager;
@@ -126,7 +127,11 @@ import com.cloud.api.query.vo.ServiceOfferingJoinVO;
 import com.cloud.configuration.Resource;
 import com.cloud.dc.DataCenter;
 import com.cloud.dc.DataCenterVO;
+import com.cloud.dc.ClusterVO;
+import com.cloud.dc.Pod;
+import com.cloud.dc.dao.ClusterDao;
 import com.cloud.dc.dao.DataCenterDao;
+import com.cloud.dc.dao.HostPodDao;
 import com.cloud.deploy.DataCenterDeployment;
 import com.cloud.deploy.DeployDestination;
 import com.cloud.deploy.DeploymentPlanner;
@@ -176,8 +181,10 @@ import com.cloud.network.security.SecurityGroupVO;
 import com.cloud.offering.DiskOffering;
 import com.cloud.offering.NetworkOffering;
 import com.cloud.offering.ServiceOffering;
+import com.cloud.org.Cluster;
 import com.cloud.offerings.NetworkOfferingVO;
 import com.cloud.offerings.dao.NetworkOfferingDao;
+import com.cloud.resource.ResourceState;
 import com.cloud.resourcelimit.CheckedReservation;
 import com.cloud.server.ManagementService;
 import com.cloud.service.ServiceOfferingVO;
@@ -193,6 +200,7 @@ import com.cloud.storage.VMTemplateVO;
 import com.cloud.storage.Volume;
 import com.cloud.storage.VolumeApiService;
 import com.cloud.storage.VolumeVO;
+import com.cloud.utils.Ternary;
 import com.cloud.storage.dao.DiskOfferingDao;
 import com.cloud.storage.dao.GuestOSDao;
 import com.cloud.storage.dao.SnapshotDao;
@@ -365,6 +373,12 @@ public class UserVmManagerImplTest {
 
     @Mock
     private VolumeDao volumeDaoMock;
+
+    @Mock
+    private ClusterDao clusterDaoMock;
+
+    @Mock
+    private HostPodDao hostPodDaoMock;
 
     @Mock
     private SnapshotDao snapshotDaoMock;
@@ -5268,5 +5282,118 @@ public class UserVmManagerImplTest {
 
         Assert.assertEquals(Integer.valueOf(500), changed.getNetworkRate());
         Mockito.verify(nicDao, Mockito.times(1)).update(Mockito.anyLong(), Mockito.any(NicVO.class));
+    }
+
+    @Test
+    public void saveDeployTimePlacementIfNotStarting_SavesClusterAndHostWhenNotStarted() {
+        DeployVMCmdByAdmin cmd = mock(DeployVMCmdByAdmin.class);
+        when(cmd.getStartVm()).thenReturn(false);
+        when(cmd.getPodId()).thenReturn(null);
+        when(cmd.getClusterId()).thenReturn(5L);
+        when(cmd.getHostId()).thenReturn(8L);
+        UserVm vm = mock(UserVm.class);
+        when(vm.getId()).thenReturn(10L);
+
+        userVmManagerImpl.saveDeployTimePlacementIfNotStarting(cmd, vm);
+
+        Mockito.verify(vmInstanceDetailsDao).addDetail(10L, VmDetailConstants.DEPLOY_CLUSTER_ID, "5", false);
+        Mockito.verify(vmInstanceDetailsDao).addDetail(10L, VmDetailConstants.DEPLOY_HOST_ID, "8", false);
+        Mockito.verify(vmInstanceDetailsDao, never()).addDetail(Mockito.anyLong(), Mockito.eq(VmDetailConstants.DEPLOY_POD_ID), Mockito.any(), anyBoolean());
+    }
+
+    @Test
+    public void saveDeployTimePlacementIfNotStarting_SavesNothingWhenStarted() {
+        DeployVMCmdByAdmin cmd = mock(DeployVMCmdByAdmin.class);
+        when(cmd.getStartVm()).thenReturn(true);
+        when(cmd.isBlankInstance()).thenReturn(false);
+
+        userVmManagerImpl.saveDeployTimePlacementIfNotStarting(cmd, mock(UserVm.class));
+
+        Mockito.verify(vmInstanceDetailsDao, never()).addDetail(Mockito.anyLong(), Mockito.anyString(), Mockito.any(), anyBoolean());
+    }
+
+    private UserVmVO mockNeverStartedVm() {
+        UserVmVO vm = mock(UserVmVO.class);
+        Mockito.lenient().when(vm.getId()).thenReturn(10L);
+        Mockito.lenient().when(vm.getLastHostId()).thenReturn(null);
+        Mockito.lenient().when(vm.getTemplateId()).thenReturn(7L);
+        return vm;
+    }
+
+    private void mockPlacementDetail(String key, String value) {
+        VMInstanceDetailVO detail = mock(VMInstanceDetailVO.class);
+        when(detail.getValue()).thenReturn(value);
+        when(vmInstanceDetailsDao.findDetail(10L, key)).thenReturn(detail);
+    }
+
+    @Test
+    public void getDeployTimePlacement_IgnoredForVmThatRanBefore() {
+        UserVmVO vm = mock(UserVmVO.class);
+        when(vm.getLastHostId()).thenReturn(3L);
+
+        Ternary<Pod, Cluster, HostVO> placement = userVmManagerImpl.getDeployTimePlacement(vm);
+
+        Assert.assertNull(placement.second());
+        Mockito.verify(vmInstanceDetailsDao, never()).findDetail(Mockito.anyLong(), Mockito.anyString());
+    }
+
+    @Test
+    public void getDeployTimePlacement_ReturnsSavedCluster() {
+        UserVmVO vm = mockNeverStartedVm();
+        mockPlacementDetail(VmDetailConstants.DEPLOY_CLUSTER_ID, "5");
+        ClusterVO cluster = mock(ClusterVO.class);
+        when(cluster.getId()).thenReturn(5L);
+        when(cluster.getPodId()).thenReturn(2L);
+        when(clusterDaoMock.findById(5L)).thenReturn(cluster);
+        when(volumeDaoMock.findReadyRootVolumesByInstance(10L)).thenReturn(Collections.emptyList());
+
+        Ternary<Pod, Cluster, HostVO> placement = userVmManagerImpl.getDeployTimePlacement(vm);
+
+        assertEquals(cluster, placement.second());
+        Assert.assertNull(placement.third());
+    }
+
+    @Test
+    public void getDeployTimePlacement_HostNotUpFallsBackToItsCluster() {
+        UserVmVO vm = mockNeverStartedVm();
+        mockPlacementDetail(VmDetailConstants.DEPLOY_HOST_ID, "8");
+        HostVO host = mock(HostVO.class);
+        when(host.getResourceState()).thenReturn(ResourceState.Maintenance);
+        when(host.getClusterId()).thenReturn(5L);
+        when(hostDao.findById(8L)).thenReturn(host);
+        ClusterVO cluster = mock(ClusterVO.class);
+        when(cluster.getId()).thenReturn(5L);
+        when(cluster.getPodId()).thenReturn(2L);
+        when(clusterDaoMock.findById(5L)).thenReturn(cluster);
+        when(volumeDaoMock.findReadyRootVolumesByInstance(10L)).thenReturn(Collections.emptyList());
+
+        Ternary<Pod, Cluster, HostVO> placement = userVmManagerImpl.getDeployTimePlacement(vm);
+
+        Assert.assertNull(placement.third());
+        assertEquals(cluster, placement.second());
+    }
+
+    @Test
+    public void getDeployTimePlacement_DroppedWhenReadyRootIsInAnotherCluster() {
+        UserVmVO vm = mockNeverStartedVm();
+        mockPlacementDetail(VmDetailConstants.DEPLOY_CLUSTER_ID, "5");
+        ClusterVO cluster = mock(ClusterVO.class);
+        when(cluster.getId()).thenReturn(5L);
+        when(cluster.getPodId()).thenReturn(2L);
+        when(clusterDaoMock.findById(5L)).thenReturn(cluster);
+        VolumeVO root = mock(VolumeVO.class);
+        when(root.getTemplateId()).thenReturn(null);
+        when(root.getPoolId()).thenReturn(20L);
+        when(volumeDaoMock.findReadyRootVolumesByInstance(10L)).thenReturn(List.of(root));
+        StoragePoolVO pool = mock(StoragePoolVO.class);
+        when(pool.isInMaintenance()).thenReturn(false);
+        when(pool.getClusterId()).thenReturn(6L);
+        when(primaryDataStoreDao.findById(20L)).thenReturn(pool);
+
+        Ternary<Pod, Cluster, HostVO> placement = userVmManagerImpl.getDeployTimePlacement(vm);
+
+        Assert.assertNull(placement.first());
+        Assert.assertNull(placement.second());
+        Assert.assertNull(placement.third());
     }
 }

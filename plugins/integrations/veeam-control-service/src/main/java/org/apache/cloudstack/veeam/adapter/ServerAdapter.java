@@ -825,7 +825,7 @@ public class ServerAdapter extends ManagerBase {
         UserVm vm = createVmWithForRestoreIfNeeded(cmd, request);
         vm = userVmManager.finalizeCreateVirtualMachine(vm.getId());
         UserVmJoinVO vo = userVmJoinDao.findById(vm.getId());
-        Vm vmObj = UserVmJoinVOToVmConverter.toVm(vo, this::getHostById, this::getDetailsByInstanceId,
+        Vm vmObj = UserVmJoinVOToVmConverter.toVm(vo, this::getHostById, this::getClusterUuidForInstance, this::getDetailsByInstanceId,
                 this::listTagsByInstanceId, this::listDiskAttachmentsByInstanceId, this::listNicsByInstance,
                 null, null, false);
         return new Pair<>(vmObj, vm);
@@ -1101,6 +1101,89 @@ public class ServerAdapter extends ManagerBase {
         return hostJoinDao.findById(hostId);
     }
 
+    /**
+     * Cluster for a VM that has no host or last host, i.e. one that has never been started. Only a cluster that the
+     * first start will certainly use is returned, following the rules the start applies before any deployment planner
+     * runs:
+     * <ol>
+     *     <li>a READY ROOT volume on a cluster-scoped primary pool that is not in maintenance pins the VM to that
+     *     pool's cluster;</li>
+     *     <li>otherwise the host or cluster given to deployVirtualMachine (kept as VM details when the VM was not
+     *     started), or a pod given there that holds a single enabled KVM cluster;</li>
+     *     <li>otherwise a zone that holds a single enabled KVM cluster.</li>
+     * </ol>
+     * In every other case the cluster is chosen by the deployment planner at start time, from host capacity, the
+     * allocation algorithm, affinity groups, tags and dedication at that moment, so it cannot be known in advance and
+     * null is returned. The planner is not run here: it is not a dry run (it updates volumes and host reservations).
+     */
+    protected String getClusterUuidForInstance(UserVmJoinVO vo) {
+        if (vo == null || vo.getLastHostId() != null) {
+            return null;
+        }
+        ClusterVO cluster = getClusterOfReadyRootVolume(vo);
+        if (cluster == null) {
+            cluster = getDeployTimeCluster(vo);
+        }
+        if (cluster == null) {
+            cluster = getSingleEnabledKvmCluster(vo.getDataCenterId(), null);
+        }
+        return cluster != null ? cluster.getUuid() : null;
+    }
+
+    private ClusterVO getClusterOfReadyRootVolume(UserVmJoinVO vo) {
+        for (VolumeVO volume : volumeDao.findReadyRootVolumesByInstance(vo.getId())) {
+            if (volume.getTemplateId() != null && volume.getTemplateId() != vo.getTemplateId()) {
+                continue;
+            }
+            StoragePoolVO pool = volume.getPoolId() != null ? primaryDataStoreDao.findById(volume.getPoolId()) : null;
+            if (pool != null && !pool.isInMaintenance() && pool.getClusterId() != null) {
+                return clusterDao.findById(pool.getClusterId());
+            }
+        }
+        return null;
+    }
+
+    private Long getLongInstanceDetail(long vmId, String key) {
+        VMInstanceDetailVO detail = vmInstanceDetailsDao.findDetail(vmId, key);
+        if (detail == null) {
+            return null;
+        }
+        try {
+            return Long.valueOf(detail.getValue());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private ClusterVO getDeployTimeCluster(UserVmJoinVO vo) {
+        Long hostId = getLongInstanceDetail(vo.getId(), VmDetailConstants.DEPLOY_HOST_ID);
+        HostJoinVO host = getHostById(hostId);
+        if (host != null && host.getRemoved() == null) {
+            return clusterDao.findById(host.getClusterId());
+        }
+        Long clusterId = getLongInstanceDetail(vo.getId(), VmDetailConstants.DEPLOY_CLUSTER_ID);
+        if (clusterId != null) {
+            ClusterVO cluster = clusterDao.findById(clusterId);
+            if (cluster != null) {
+                return cluster;
+            }
+        }
+        Long podId = getLongInstanceDetail(vo.getId(), VmDetailConstants.DEPLOY_POD_ID);
+        return podId != null ? getSingleEnabledKvmCluster(vo.getDataCenterId(), podId) : null;
+    }
+
+    private ClusterVO getSingleEnabledKvmCluster(long zoneId, Long podId) {
+        List<ClusterVO> clusters = podId != null ? clusterDao.listByPodId(podId)
+                : clusterDao.listByDcHyType(zoneId, Hypervisor.HypervisorType.KVM.toString());
+        List<Long> clustersInDisabledPods = clusterDao.listClustersWithDisabledPods(zoneId);
+        List<ClusterVO> candidates = clusters.stream()
+                .filter(c -> Hypervisor.HypervisorType.KVM.equals(c.getHypervisorType()))
+                .filter(c -> Grouping.AllocationState.Enabled.equals(c.getAllocationState()))
+                .filter(c -> clustersInDisabledPods == null || !clustersInDisabledPods.contains(c.getId()))
+                .collect(Collectors.toList());
+        return candidates.size() == 1 ? candidates.get(0) : null;
+    }
+
     protected VolumeJoinVO getVolumeById(Long volumeId) {
         if (volumeId == null) {
             return null;
@@ -1283,6 +1366,7 @@ public class ServerAdapter extends ManagerBase {
                 Arrays.asList(UserVmManager.CKS_NODE), ownerDetails.first(), ownerDetails.second(), filter);
         return UserVmJoinVOToVmConverter.toVmList(vms,
                 this::getHostById,
+                this::getClusterUuidForInstance,
                 this::getDetailsByInstanceId,
                 (includeTags || allContent) ? this::listTagsByInstanceId : null,
                 (includeDisks || allContent) ? this::listDiskAttachmentsByInstanceId : null,
@@ -1301,6 +1385,7 @@ public class ServerAdapter extends ManagerBase {
         }
         return UserVmJoinVOToVmConverter.toVm(vo,
                 this::getHostById,
+                this::getClusterUuidForInstance,
                 this::getDetailsByInstanceId,
                 (includeTags || allContent) ? this::listTagsByInstanceId : null,
                 (includeDisks || allContent) ? this::listDiskAttachmentsByInstanceId : null,

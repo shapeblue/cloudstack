@@ -24,11 +24,13 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -73,7 +75,9 @@ import com.cloud.api.query.vo.AsyncJobJoinVO;
 import com.cloud.api.query.vo.DataCenterJoinVO;
 import com.cloud.api.query.vo.HostJoinVO;
 import com.cloud.api.query.vo.StoragePoolJoinVO;
+import com.cloud.api.query.vo.UserVmJoinVO;
 import com.cloud.api.query.vo.VolumeJoinVO;
+import com.cloud.dc.ClusterVO;
 import com.cloud.dc.DataCenterVO;
 import com.cloud.dc.dao.ClusterDao;
 import com.cloud.dc.dao.DataCenterDao;
@@ -85,6 +89,7 @@ import com.cloud.network.NetworkModel;
 import com.cloud.network.Networks;
 import com.cloud.network.dao.NetworkDao;
 import com.cloud.network.dao.NetworkVO;
+import com.cloud.org.Grouping;
 import com.cloud.projects.Project;
 import com.cloud.projects.ProjectManager;
 import com.cloud.service.ServiceOfferingVO;
@@ -103,6 +108,7 @@ import com.cloud.utils.exception.CloudRuntimeException;
 import com.cloud.vm.NicVO;
 import com.cloud.vm.UserVmManager;
 import com.cloud.vm.UserVmVO;
+import com.cloud.vm.VMInstanceDetailVO;
 import com.cloud.vm.VmDetailConstants;
 import com.cloud.vm.dao.NicDao;
 import com.cloud.vm.dao.UserVmDao;
@@ -1136,5 +1142,127 @@ public class ServerAdapterTest {
     @Test(expected = InvalidParameterValueException.class)
     public void testListDisksByBackupUuid_AlwaysThrows() {
         serverAdapter.listDisksByBackupUuid("backup-uuid");
+    }
+
+    private UserVmJoinVO mockVmJoinForClusterLookup() {
+        UserVmJoinVO vo = mock(UserVmJoinVO.class);
+        Mockito.lenient().when(vo.getId()).thenReturn(10L);
+        Mockito.lenient().when(vo.getDataCenterId()).thenReturn(1L);
+        Mockito.lenient().when(vo.getTemplateId()).thenReturn(7L);
+        Mockito.lenient().when(vo.getLastHostId()).thenReturn(null);
+        return vo;
+    }
+
+    private ClusterVO mockCluster(long id, String uuid, Grouping.AllocationState state) {
+        ClusterVO cluster = mock(ClusterVO.class);
+        Mockito.lenient().when(cluster.getId()).thenReturn(id);
+        Mockito.lenient().when(cluster.getUuid()).thenReturn(uuid);
+        Mockito.lenient().when(cluster.getHypervisorType()).thenReturn(Hypervisor.HypervisorType.KVM);
+        Mockito.lenient().when(cluster.getAllocationState()).thenReturn(state);
+        return cluster;
+    }
+
+    private VolumeVO mockReadyRoot(Long poolId) {
+        VolumeVO root = mock(VolumeVO.class);
+        Mockito.lenient().when(root.getPoolId()).thenReturn(poolId);
+        Mockito.lenient().when(root.getTemplateId()).thenReturn(null);
+        return root;
+    }
+
+    private void mockDetail(String key, String value) {
+        VMInstanceDetailVO detail = mock(VMInstanceDetailVO.class);
+        when(detail.getValue()).thenReturn(value);
+        when(vmInstanceDetailsDao.findDetail(10L, key)).thenReturn(detail);
+    }
+
+    @Test
+    public void getClusterUuidForInstance_ReturnsNullForVmThatRanBefore() {
+        UserVmJoinVO vo = mock(UserVmJoinVO.class);
+        when(vo.getLastHostId()).thenReturn(3L);
+
+        assertNull(serverAdapter.getClusterUuidForInstance(vo));
+        verify(volumeDao, never()).findReadyRootVolumesByInstance(anyLong());
+    }
+
+    @Test
+    public void getClusterUuidForInstance_ReadyRootOnClusterPoolWinsOverDeployTimeCluster() {
+        UserVmJoinVO vo = mockVmJoinForClusterLookup();
+        VolumeVO root = mockReadyRoot(20L);
+        when(volumeDao.findReadyRootVolumesByInstance(10L)).thenReturn(List.of(root));
+        StoragePoolVO pool = mock(StoragePoolVO.class);
+        when(pool.isInMaintenance()).thenReturn(false);
+        when(pool.getClusterId()).thenReturn(5L);
+        when(primaryDataStoreDao.findById(20L)).thenReturn(pool);
+        ClusterVO cluster = mockCluster(5L, "cluster-root", Grouping.AllocationState.Enabled);
+        when(clusterDao.findById(5L)).thenReturn(cluster);
+
+        assertEquals("cluster-root", serverAdapter.getClusterUuidForInstance(vo));
+        verify(vmInstanceDetailsDao, never()).findDetail(anyLong(), any());
+    }
+
+    @Test
+    public void getClusterUuidForInstance_UsesDeployTimeClusterWhenRootIsOnZoneWidePool() {
+        UserVmJoinVO vo = mockVmJoinForClusterLookup();
+        VolumeVO root = mockReadyRoot(20L);
+        when(volumeDao.findReadyRootVolumesByInstance(10L)).thenReturn(List.of(root));
+        StoragePoolVO zoneWidePool = mock(StoragePoolVO.class);
+        when(zoneWidePool.getClusterId()).thenReturn(null);
+        when(primaryDataStoreDao.findById(20L)).thenReturn(zoneWidePool);
+        mockDetail(VmDetailConstants.DEPLOY_CLUSTER_ID, "6");
+        ClusterVO cluster = mockCluster(6L, "cluster-requested", Grouping.AllocationState.Enabled);
+        when(clusterDao.findById(6L)).thenReturn(cluster);
+
+        assertEquals("cluster-requested", serverAdapter.getClusterUuidForInstance(vo));
+    }
+
+    @Test
+    public void getClusterUuidForInstance_UsesClusterOfDeployTimeHost() {
+        UserVmJoinVO vo = mockVmJoinForClusterLookup();
+        when(volumeDao.findReadyRootVolumesByInstance(10L)).thenReturn(Collections.emptyList());
+        mockDetail(VmDetailConstants.DEPLOY_HOST_ID, "8");
+        HostJoinVO host = mock(HostJoinVO.class);
+        when(host.getClusterId()).thenReturn(4L);
+        when(hostJoinDao.findById(8L)).thenReturn(host);
+        ClusterVO cluster = mockCluster(4L, "cluster-of-host", Grouping.AllocationState.Enabled);
+        when(clusterDao.findById(4L)).thenReturn(cluster);
+
+        assertEquals("cluster-of-host", serverAdapter.getClusterUuidForInstance(vo));
+    }
+
+    @Test
+    public void getClusterUuidForInstance_UsesOnlyEnabledKvmClusterOfZone() {
+        UserVmJoinVO vo = mockVmJoinForClusterLookup();
+        when(volumeDao.findReadyRootVolumesByInstance(10L)).thenReturn(Collections.emptyList());
+        ClusterVO enabled = mockCluster(3L, "cluster-only", Grouping.AllocationState.Enabled);
+        ClusterVO disabled = mockCluster(9L, "cluster-disabled", Grouping.AllocationState.Disabled);
+        when(clusterDao.listByDcHyType(1L, Hypervisor.HypervisorType.KVM.toString())).thenReturn(List.of(disabled, enabled));
+        when(clusterDao.listClustersWithDisabledPods(1L)).thenReturn(Collections.emptyList());
+
+        assertEquals("cluster-only", serverAdapter.getClusterUuidForInstance(vo));
+    }
+
+    @Test
+    public void getClusterUuidForInstance_ReturnsNullWhenPlannerHasToChooseBetweenClusters() {
+        UserVmJoinVO vo = mockVmJoinForClusterLookup();
+        when(volumeDao.findReadyRootVolumesByInstance(10L)).thenReturn(Collections.emptyList());
+        ClusterVO first = mockCluster(3L, "cluster-a", Grouping.AllocationState.Enabled);
+        ClusterVO second = mockCluster(9L, "cluster-b", Grouping.AllocationState.Enabled);
+        when(clusterDao.listByDcHyType(1L, Hypervisor.HypervisorType.KVM.toString())).thenReturn(List.of(first, second));
+        when(clusterDao.listClustersWithDisabledPods(1L)).thenReturn(Collections.emptyList());
+
+        assertNull(serverAdapter.getClusterUuidForInstance(vo));
+    }
+
+    @Test
+    public void getClusterUuidForInstance_DeployTimePodWithSeveralClustersReturnsNull() {
+        UserVmJoinVO vo = mockVmJoinForClusterLookup();
+        when(volumeDao.findReadyRootVolumesByInstance(10L)).thenReturn(Collections.emptyList());
+        mockDetail(VmDetailConstants.DEPLOY_POD_ID, "2");
+        ClusterVO first = mockCluster(3L, "cluster-a", Grouping.AllocationState.Enabled);
+        ClusterVO second = mockCluster(9L, "cluster-b", Grouping.AllocationState.Enabled);
+        when(clusterDao.listByPodId(2L)).thenReturn(List.of(first, second));
+        when(clusterDao.listClustersWithDisabledPods(1L)).thenReturn(Collections.emptyList());
+
+        assertNull(serverAdapter.getClusterUuidForInstance(vo));
     }
 }

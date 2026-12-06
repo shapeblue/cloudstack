@@ -1618,6 +1618,11 @@ public class VirtualMachineManagerImpl extends ManagerBase implements VirtualMac
                             if (vmInstanceDetailsDao.findDetail(vm.getId(), VmDetailConstants.DEPLOY_VM) != null) {
                                 vmInstanceDetailsDao.removeDetail(vm.getId(), VmDetailConstants.DEPLOY_VM);
                             }
+                            if (VirtualMachine.Type.User.equals(vm.getType())) {
+                                for (String placementDetail : VmDetailConstants.DEPLOY_PLACEMENT_DETAILS) {
+                                    vmInstanceDetailsDao.removeDetail(vm.getId(), placementDetail);
+                                }
+                            }
 
                             startedVm = vm;
                             logger.debug("Start completed for VM {}", vm);

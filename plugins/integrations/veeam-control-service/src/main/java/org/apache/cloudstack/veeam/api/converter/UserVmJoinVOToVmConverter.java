@@ -61,6 +61,7 @@ public final class UserVmJoinVOToVmConverter {
      */
     public static Vm toVm(final UserVmJoinVO src,
                           final Function<Long, HostJoinVO> hostResolver,
+                          final Function<UserVmJoinVO, String> clusterResolver,
                           final Function<Long, Map<String, String>> detailsResolver,
                           final Function<Long, List<Tag>> tagsResolver,
                           final Function<Long, List<DiskAttachment>> disksResolver,
@@ -114,6 +115,14 @@ public final class UserVmJoinVOToVmConverter {
                         "clusters",
                         hostVo.getClusterUuid()));
             }
+        }
+        // oVirt always reports a cluster for a VM, even one that never ran. Without it, clients such as
+        // Veeam place the VM directly under the manager and leave it out of zone/cluster-scoped jobs.
+        if (dst.getCluster() == null && clusterResolver != null) {
+            dst.setCluster(buildRef(
+                    basePath + ApiRouteHandler.BASE_ROUTE,
+                    "clusters",
+                    clusterResolver.apply(src)));
         }
 
         String memory = String.valueOf(src.getRamSize() * 1024L * 1024L);
@@ -238,6 +247,7 @@ public final class UserVmJoinVOToVmConverter {
 
     public static List<Vm> toVmList(final List<UserVmJoinVO> srcList,
                                     final Function<Long, HostJoinVO> hostResolver,
+                                    final Function<UserVmJoinVO, String> clusterResolver,
                                     final Function<Long, Map<String, String>> detailsResolver,
                                     final Function<Long, List<Tag>> tagsResolver,
                                     final Function<Long, List<DiskAttachment>> disksResolver,
@@ -246,7 +256,7 @@ public final class UserVmJoinVOToVmConverter {
                                     final Function<Long, List<SecurityGroupVO>> securityGroupsResolver,
                                     final boolean allContent) {
         return srcList.stream()
-                .map(v -> toVm(v, hostResolver, detailsResolver, tagsResolver, disksResolver,
+                .map(v -> toVm(v, hostResolver, clusterResolver, detailsResolver, tagsResolver, disksResolver,
                         nicsResolver, sharedFsResolver, securityGroupsResolver, allContent))
                 .collect(Collectors.toList());
     }

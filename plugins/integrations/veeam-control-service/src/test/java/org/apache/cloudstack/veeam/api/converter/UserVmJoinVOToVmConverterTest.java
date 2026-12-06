@@ -62,7 +62,7 @@ public class UserVmJoinVOToVmConverterTest {
         when(src.getAffinityGroupUuid()).thenReturn("ag-1");
         when(src.getUserDataUuid()).thenReturn("ud-1");
 
-        final Vm vm = UserVmJoinVOToVmConverter.toVm(src, null, null, null, null, null, null, null, false);
+        final Vm vm = UserVmJoinVOToVmConverter.toVm(src, null, null, null, null, null, null, null, null, false);
 
         assertEquals("vm-1", vm.getId());
         assertEquals("vm-1-name", vm.getName());
@@ -118,6 +118,7 @@ public class UserVmJoinVOToVmConverterTest {
         final Vm vm = UserVmJoinVOToVmConverter.toVm(
                 src,
                 id -> hostVo,
+                ignored -> "cluster-from-resolver",
                 id -> Map.of(ApiConstants.BootType.UEFI.toString(), "true"),
                 id -> List.of(tag),
                 id -> List.of(disk),
@@ -136,5 +137,30 @@ public class UserVmJoinVOToVmConverterTest {
         assertEquals("acct-2", vm.getAccountId());
         assertEquals("ag-2", vm.getAffinityGroupId());
         assertEquals("ud-2", vm.getUserDataId());
+    }
+
+    @Test
+    public void testToVm_NeverStartedVmGetsClusterFromResolverAndNoHost() {
+        final UserVmJoinVO src = mock(UserVmJoinVO.class);
+        when(src.getId()).thenReturn(303L);
+        when(src.getUuid()).thenReturn("vm-3");
+        when(src.getName()).thenReturn("vm-3-name");
+        when(src.getState()).thenReturn(VirtualMachine.State.Stopped);
+        when(src.getCreated()).thenReturn(new Date(5000L));
+        when(src.getHostUuid()).thenReturn(null);
+        when(src.getHostId()).thenReturn(null);
+        when(src.getLastHostId()).thenReturn(null);
+        when(src.getRamSize()).thenReturn(512);
+        when(src.getCpu()).thenReturn(1);
+
+        final Vm vm = UserVmJoinVOToVmConverter.toVm(src, id -> null, ignored -> "cluster-3",
+                null, null, null, null, null, null, false);
+
+        assertEquals("down", vm.getStatus());
+        assertNull(vm.getHost());
+        assertNotNull(vm.getCluster());
+        assertEquals("cluster-3", vm.getCluster().getId());
+        assertEquals("/api/clusters/cluster-3", vm.getCluster().getHref().substring(
+                vm.getCluster().getHref().indexOf("/api/clusters/")));
     }
 }

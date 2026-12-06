@@ -16,6 +16,8 @@
 // under the License.
 package com.cloud.vm;
 
+import java.util.List;
+
 public interface VmDetailConstants {
     String KEYBOARD = "keyboard";
     String CPU_CORE_PER_SOCKET = "cpu.corespersocket";
@@ -75,6 +77,11 @@ public interface VmDetailConstants {
     String MEMORY_OVER_COMMIT_RATIO = "memoryOvercommitRatio";
     String MESSAGE_RESERVED_CAPACITY_FREED_FLAG = "Message.ReservedCapacityFreed.Flag";
     String DEPLOY_VM = "deployvm";
+    // Placement requested when the VM was deployed without being started; applied on its first start
+    String DEPLOY_POD_ID = "deployPodId";
+    String DEPLOY_CLUSTER_ID = "deployClusterId";
+    String DEPLOY_HOST_ID = "deployHostId";
+    List<String> DEPLOY_PLACEMENT_DETAILS = List.of(DEPLOY_POD_ID, DEPLOY_CLUSTER_ID, DEPLOY_HOST_ID);
     String SSH_PUBLIC_KEY = "SSH.PublicKey";
     String SSH_KEY_PAIR_NAMES = "SSH.KeyPairNames";
     String PASSWORD = "password";
