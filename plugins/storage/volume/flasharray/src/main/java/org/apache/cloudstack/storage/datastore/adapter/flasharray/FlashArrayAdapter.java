@@ -27,6 +27,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -61,6 +62,7 @@ import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClients;
 import org.apache.http.message.BasicNameValuePair;
 import org.apache.http.ssl.SSLContextBuilder;
+import org.apache.http.util.EntityUtils;
 
 import com.cloud.utils.exception.CloudRuntimeException;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -77,6 +79,8 @@ public class FlashArrayAdapter implements ProviderAdapter {
     protected Logger logger = LogManager.getLogger(getClass());
 
     public static final String HOSTGROUP = "hostgroup";
+    // Safety cap on performance result pages followed by isHostWritingToStorage, to bound a host-liveness check.
+    private static final int MAX_PERFORMANCE_PAGES = 50;
     public static final String STORAGE_POD = "pod";
     public static final String KEY_TTL = "keyttl";
     public static final String CONNECT_TIMEOUT_MS = "connectTimeoutMs";
@@ -153,11 +157,13 @@ public class FlashArrayAdapter implements ProviderAdapter {
         try {
             FlashArrayList<FlashArrayConnection> list = null;
             FlashArrayHost host = getHost(hostname);
-            if (host != null) {
-                list = POST("/connections?host_names=" + host.getName() + "&volume_names=" + volumeName, null,
-                    new TypeReference<FlashArrayList<FlashArrayConnection>>() {
-                });
+            if (host == null) {
+                throw new RuntimeException("Host [" + hostname + "] not found in FlashArray at [" + url
+                        + "]. The host object on the array must have the same name as the CloudStack host");
             }
+            list = POST("/connections?host_names=" + host.getName() + "&volume_names=" + volumeName, null,
+                new TypeReference<FlashArrayList<FlashArrayConnection>>() {
+            });
 
             if (list == null || list.getItems() == null || list.getItems().size() == 0) {
                 throw new RuntimeException("Volume attach did not return lun information");
@@ -180,7 +186,7 @@ public class FlashArrayAdapter implements ProviderAdapter {
                 if (list != null && list.getItems() != null) {
                     for (FlashArrayConnection conn : list.getItems()) {
                         if (conn.getHost() != null && conn.getHost().getName() != null &&
-                            (conn.getHost().getName().equals(hostname) || conn.getHost().getName().equals(hostname.substring(0, hostname.indexOf('.')))) &&
+                            (conn.getHost().getName().equals(hostname) || conn.getHost().getName().equals(shortHostName(hostname))) &&
                             conn.getLun() != null) {
                             return "" + conn.getLun();
                         }
@@ -207,6 +213,96 @@ public class FlashArrayAdapter implements ProviderAdapter {
         FlashArrayHost host = getHost(hostname);
         if (host != null) {
             DELETE("/connections?host_names=" + host.getName() + "&volume_names=" + volumeName);
+        }
+    }
+
+    @Override
+    public void disconnectAll(ProviderAdapterContext context, ProviderAdapterDataObject dataObject) {
+        String volumeName = normalizeName(pod, dataObject.getExternalName());
+        // This is a storage fence, so it must not silently succeed while a host still has access: listing
+        // failures are propagated (not swallowed), every connection is removed (not just the first host-group),
+        // and the result is re-verified so HA aborts the restart if the fence cannot be confirmed.
+        for (FlashArrayConnection conn : getVolumeConnections(volumeName)) {
+            if (conn.getHostGroup() != null && conn.getHostGroup().getName() != null) {
+                DELETE("/connections?host_group_names=" + conn.getHostGroup().getName() + "&volume_names=" + volumeName);
+            } else if (conn.getHost() != null && conn.getHost().getName() != null) {
+                DELETE("/connections?host_names=" + conn.getHost().getName() + "&volume_names=" + volumeName);
+            }
+        }
+        List<FlashArrayConnection> remaining = getVolumeConnections(volumeName);
+        if (!remaining.isEmpty()) {
+            throw new CloudRuntimeException("Failed to detach volume [" + volumeName + "] from all hosts on FlashArray ["
+                    + url + "]: " + remaining.size() + " connection(s) remain");
+        }
+    }
+
+    /**
+     * Returns the host/host-group connections for a volume. An empty list means the volume no longer exists on
+     * the array (nothing to detach); any other error is propagated so a storage fence cannot silently succeed.
+     */
+    private List<FlashArrayConnection> getVolumeConnections(String volumeName) {
+        try {
+            FlashArrayList<FlashArrayConnection> list = GET("/connections?volume_names=" + volumeName,
+                    new TypeReference<FlashArrayList<FlashArrayConnection>>() {
+                    });
+            return list != null && list.getItems() != null ? list.getItems() : new ArrayList<>();
+        } catch (CloudRuntimeException e) {
+            if (e.toString().contains("Bad Request")) {
+                return new ArrayList<>();
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public Boolean isHostWritingToStorage(ProviderAdapterContext context, String hostname, long windowInSeconds) {
+        FlashArrayHost host = getHost(hostname);
+        if (host == null) {
+            // no host object on the array: we cannot say whether the host is writing, so report unknown
+            return null;
+        }
+        try {
+            // Look at the host's write performance across the window [now - windowInSeconds, now] rather than a
+            // single instant, so a momentary I/O lull on a busy host is not mistaken for inactivity. The host is
+            // considered writing if any sample in the window shows writes. All result pages are followed, so a
+            // later page carrying writes is not missed.
+            long endTime = System.currentTimeMillis();
+            long startTime = endTime - (windowInSeconds * 1000L);
+            String basePath = "/hosts/performance?names=" + host.getName() + "&start_time=" + startTime + "&end_time=" + endTime;
+            boolean sawMetric = false;
+            String continuationToken = null;
+            int page = 0;
+            do {
+                String path = continuationToken != null ? basePath + "&continuation_token=" + continuationToken : basePath;
+                FlashArrayList<FlashArrayHostPerformance> list = GET(path,
+                        new TypeReference<FlashArrayList<FlashArrayHostPerformance>>() {
+                        });
+                if (list == null || list.getItems() == null) {
+                    return null;
+                }
+                for (FlashArrayHostPerformance perf : list.getItems()) {
+                    Long writesPerSec = perf.getWritesPerSec();
+                    Long writeBytesPerSec = perf.getWriteBytesPerSec();
+                    if (writesPerSec != null || writeBytesPerSec != null) {
+                        sawMetric = true;
+                    }
+                    if ((writesPerSec != null && writesPerSec > 0) || (writeBytesPerSec != null && writeBytesPerSec > 0)) {
+                        return true;
+                    }
+                }
+                continuationToken = Boolean.TRUE.equals(list.getMoreItemsRemaining()) ? list.getContinuationToken() : null;
+            } while (continuationToken != null && ++page < MAX_PERFORMANCE_PAGES);
+
+            if (continuationToken != null) {
+                // more pages remain but we stopped paging: cannot rule out writes, so report unknown
+                return null;
+            }
+            // samples present but all zero => not writing; no usable metric => unknown
+            return sawMetric ? Boolean.FALSE : null;
+        } catch (Exception e) {
+            // conservative: on any error the caller must not conclude the host is dead
+            logger.debug("Unable to read host [{}] performance from FlashArray [{}]: {}", host.getName(), url, e.getMessage());
+            return null;
         }
     }
 
@@ -571,25 +667,31 @@ public class FlashArrayAdapter implements ProviderAdapter {
         return false;
     }
 
-    private FlashArrayHost getHost(String hostname) {
-        FlashArrayList<FlashArrayHost> list = null;
+    FlashArrayHost getHost(String hostname) {
+        FlashArrayHost host = findHost(hostname);
+        String shortName = shortHostName(hostname);
+        if (host == null && !shortName.equals(hostname)) {
+            host = findHost(shortName);
+        }
+        return host;
+    }
 
+    // The array answers 400 for an unknown host name, which is a normal "not found" here
+    FlashArrayHost findHost(String name) {
         try {
-            list = GET("/hosts?names=" + hostname,
+            FlashArrayList<FlashArrayHost> list = GET("/hosts?names=" + name,
                 new TypeReference<FlashArrayList<FlashArrayHost>>() {
                 });
+            return (FlashArrayHost) getFlashArrayItem(list);
         } catch (Exception e) {
-
+            logger.debug("Host [" + name + "] not found in FlashArray at [" + url + "]: " + e.getMessage());
+            return null;
         }
+    }
 
-        if (list == null) {
-            if (hostname.indexOf('.') > 0) {
-                list = GET("/hosts?names=" + hostname.substring(0, (hostname.indexOf('.'))),
-                    new TypeReference<FlashArrayList<FlashArrayHost>>() {
-                });
-            }
-        }
-        return (FlashArrayHost) getFlashArrayItem(list);
+    static String shortHostName(String hostname) {
+        int dot = hostname.indexOf('.');
+        return dot > 0 ? hostname.substring(0, dot) : hostname;
     }
 
     private String getAccessToken() {
@@ -661,10 +763,9 @@ public class FlashArrayAdapter implements ProviderAdapter {
                             "Authentication responded successfully but no api token was returned");
                 }
                 return legacyToken.getApiToken();
-            } else if (statusCode == 401 || statusCode == 403) {
-                throw new CloudRuntimeException(
-                        "Authentication or Authorization to FlashArray [" + url + "] with user [" + username
-                                + "] failed, unable to retrieve session token");
+            } else if (statusCode == 400 || statusCode == 401 || statusCode == 403) {
+                // the legacy login endpoint answers 400 {"msg": "invalid credentials"} for a wrong username or password
+                throw new CloudRuntimeException(legacyLoginFailureMessage(statusCode, readBody(response)));
             } else {
                 throw new CloudRuntimeException(
                         "Unexpected HTTP response code from FlashArray [" + url + "] - [" + statusCode
@@ -678,6 +779,24 @@ public class FlashArrayAdapter implements ProviderAdapter {
                     logger.debug("Error closing legacy auth/apitoken response from FlashArray [" + url + "]", e);
                 }
             }
+        }
+    }
+
+    String legacyLoginFailureMessage(int statusCode, String arrayMessage) {
+        String msg = "Authentication to FlashArray [" + url + "] with user [" + username
+                + "] failed, check the username and password configured for this storage pool (HTTP " + statusCode;
+        if (arrayMessage != null && !arrayMessage.isBlank()) {
+            msg += ": " + arrayMessage.trim();
+        }
+        return msg + ")";
+    }
+
+    private String readBody(CloseableHttpResponse response) {
+        try {
+            return response.getEntity() == null ? null
+                    : EntityUtils.toString(response.getEntity(), "UTF-8");
+        } catch (IOException e) {
+            return null;
         }
     }
 
@@ -941,7 +1060,7 @@ public class FlashArrayAdapter implements ProviderAdapter {
     }
 
     private Object getFlashArrayItem(FlashArrayList<?> list) {
-        if (list.getItems() != null && list.getItems().size() > 0) {
+        if (list != null && list.getItems() != null && list.getItems().size() > 0) {
             return list.getItems().get(0);
         } else {
             return null;
