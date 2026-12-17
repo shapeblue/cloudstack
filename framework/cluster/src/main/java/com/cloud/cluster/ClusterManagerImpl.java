@@ -1079,6 +1079,7 @@ public class ClusterManagerImpl extends ManagerBase implements ClusterManager, C
                         logger.info("Management server {}, runId {} is being started", mshost, _runId);
                     }
                 }
+                removeStaleRecordsWithSameIp();
 
                 return mshost;
             }
@@ -1296,6 +1297,19 @@ public class ClusterManagerImpl extends ManagerBase implements ClusterManager, C
 
     public int getHeartbeatInterval() {
         return HeartbeatInterval.value();
+    }
+
+    /**
+     * Removes Down records that have this server's IP but another msid. They are left behind when the msid
+     * of this server changed, and make the agents avoid this IP even though the server is Up.
+     */
+    protected void removeStaleRecordsWithSameIp() {
+        for (final ManagementServerHostVO host : _mshostDao.listBy(ManagementServerHost.State.Down)) {
+            if (host.getMsid() != _msId && _clusterNodeIP.equals(host.getServiceIP())) {
+                logger.info("Removing stale management server record {} that has the same IP {} as this server", host, _clusterNodeIP);
+                _mshostDao.remove(host.getId());
+            }
+        }
     }
 
     private void checkConflicts() throws ConfigurationException {
