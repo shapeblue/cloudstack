@@ -38,7 +38,6 @@ import com.cloud.host.Host;
 import com.cloud.host.HostVO;
 import com.cloud.hypervisor.Hypervisor.HypervisorType;
 import com.cloud.utils.component.AdapterBase;
-import com.cloud.utils.net.MacAddress;
 import com.cloud.utils.net.NetUtils;
 
 /**
@@ -54,16 +53,9 @@ public class CloudZonesStartupProcessor extends AdapterBase implements StartupCo
     @Inject
     private AgentManager _agentManager = null;
 
-    private long _nodeId = -1;
-
     @Override
     public boolean configure(String name, Map<String, Object> params) throws ConfigurationException {
         _agentManager.registerForInitialConnects(this, false);
-        if (_nodeId == -1) {
-            // FIXME: We really should not do this like this. It should be done
-            // at config time and is stored as a config variable.
-            _nodeId = MacAddress.getMacAddress().toLong();
-        }
         return true;
     }
 

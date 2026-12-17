@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.TimeZone;
+import java.util.stream.Collectors;
 
 
 import org.apache.commons.collections.CollectionUtils;
@@ -271,7 +272,13 @@ public class ManagementServerHostDaoImpl extends GenericDaoBase<ManagementServer
     public List<String> listNonUpStateMsIPs() {
         SearchCriteria<String> sc = NonUpStateMsSearch.create();
         sc.addAnd("state", SearchCriteria.Op.NLIKE, State.Up);
-        return customSearch(sc, null);
+        List<String> ips = customSearch(sc, null);
+        if (ips.isEmpty()) {
+            return ips;
+        }
+        // A server whose msid changed leaves a Down record with its own IP, which must not make the agents avoid it.
+        ips.removeAll(listBy(State.Up).stream().map(ManagementServerHostVO::getServiceIP).collect(Collectors.toList()));
+        return ips;
     }
 
     @Override
